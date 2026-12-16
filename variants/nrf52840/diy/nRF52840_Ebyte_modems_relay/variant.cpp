@@ -67,8 +67,7 @@ void initVariant()
     // Входи IN — у стан «вимкнено» ще до подачі живлення на модулі реле
     relayHardwareInit();
 #endif
-    pinMode(RT9080_EN_PIN, OUTPUT);
-    digitalWrite(RT9080_EN_PIN, RELAY_GPS_RAIL ? HIGH : LOW);
+    relayAuxInit();
 #endif
 }
 
