@@ -7,13 +7,15 @@
 #define RELAY_CHANNEL_PREFIX "relay"
 #endif
 
-// Початковий стан виходів реле («вимкнено»); для PCA9685 — з earlyInitVariant(), до сканування I2C
+#ifdef RELAY_PCA9685
+// Запуск PCA9685 і виходи «вимкнено» — з earlyInitVariant(), до сканування I2C
 void relayHardwareInit();
-// Виходи P1.06/P1.07 і ключ живлення колодки GPS — після relayHardwareInit(), щоб модулі реле отримали живлення вже вимкненими
+#endif
+// Виходи P1.06/P1.07 і ключ живлення колодки GPS (вимкнено) — з initVariant()
 void relayAuxInit();
 
-// Керування реле текстовими командами (R1 ON, M1 ON / OUT1 ON, PWR ON, ALL OFF, S1 90, STATUS) в особистих повідомленнях
-// або в каналі керування
+// Керування реле текстовими командами (R1 ON, R1 LOW / HIGH / REVERSE, M1 ON / OUT1 ON, PWR ON, ALL OFF, S1 90, STATUS)
+// в особистих повідомленнях або в каналі керування
 class RelayModule : public SinglePortModule
 {
   public:
@@ -44,9 +46,10 @@ class RelayModule : public SinglePortModule
 #ifdef RELAY_PWR_PIN
     void setPower(bool on);
 #endif
-    bool isAllowed(NodeNum from) const;
+    bool isAllowed(const meshtastic_MeshPacket &mp, bool viaChannel) const;
     bool isRelayChannel(uint8_t chIndex) const;
     void sendStatus(const meshtastic_MeshPacket &req);
+    void sendHelp(const meshtastic_MeshPacket &req);
     void sendText(const meshtastic_MeshPacket &req, const char *text, size_t len);
 #ifdef RELAY_RESTORE_ON_REBOOT
     void restoreState();

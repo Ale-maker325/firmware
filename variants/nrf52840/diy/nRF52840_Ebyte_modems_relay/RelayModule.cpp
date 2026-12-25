@@ -11,10 +11,20 @@
 #include <stdlib.h>
 #include <strings.h>
 
-#ifdef RELAY_RESTORE_ON_REBOOT
 #include "FSCommon.h"
 #include "SPILock.h"
 #include "SafeFile.h"
+
+// Логіка реле, змінена командою R1 LOW / HIGH / REVERSE; переживає вимкнення живлення і скидання налаштувань
+#define RELAY_LOGIC_FILE "/relay_logic.bin"
+#define RELAY_LOGIC_MAGIC 0x5A
+
+struct RelaySavedLogic {
+    uint8_t magic;
+    uint8_t activeLow[RELAY_COUNT];
+};
+
+#ifdef RELAY_RESTORE_ON_REBOOT
 #include "sleep.h"
 
 #define RELAY_STATE_FILE "/relay_state.bin"
@@ -65,10 +75,7 @@ static void pcaSetChannel(uint8_t ch, uint16_t on, uint16_t off)
     pcaWrite(PCA_LED0 + 4 * ch, regs, 4);
 }
 
-static bool activeLow(uint8_t)
-{
-    return RELAY_ACTIVE_LOW != 0;
-}
+static bool relayActiveLow[RELAY_COUNT];
 
 static void writeOutput(uint8_t idx, bool high)
 {
@@ -78,8 +85,15 @@ static void writeOutput(uint8_t idx, bool high)
         pcaSetChannel(idx, 0, PCA_FULL << 8);
 }
 
+static void driveOff(uint8_t idx)
+{
+    writeOutput(idx, relayActiveLow[idx]);
+}
+
 void relayHardwareInit()
 {
+    for (bool &low : relayActiveLow)
+        low = RELAY_ACTIVE_LOW != 0;
     Wire1.begin();
     // Сон (потрібен для зміни частоти), ALLCALL вимкнено: інакше відгук на 0x70 сканер прийме за датчик SHTC3
     if (!pcaWriteByte(PCA_MODE1, 0x10)) {
@@ -94,34 +108,64 @@ void relayHardwareInit()
     pcaWriteByte(PCA_MODE1, 0x20); // автоінкремент адреси, вихід зі сну
     delay(1);
     for (uint8_t i = 0; i < RELAY_COUNT; i++)
-        writeOutput(i, activeLow(i));
+        driveOff(i);
     LOG_INFO("PCA9685 at 0x%x: %u outputs", RELAY_PCA9685, RELAY_COUNT);
 }
 
 #else
 static const uint8_t relayPins[RELAY_COUNT] = RELAY_PINS;
-static const bool relayActiveLow[RELAY_COUNT] = RELAY_ACTIVE_LOWS;
-
-static bool activeLow(uint8_t idx)
-{
-    return relayActiveLow[idx];
-}
+static bool relayActiveLow[RELAY_COUNT] = RELAY_ACTIVE_LOWS;
 
 static void writeOutput(uint8_t idx, bool high)
 {
     digitalWrite(relayPins[idx], high ? HIGH : LOW);
 }
 
-void relayHardwareInit()
+// До цього моменту вивід від'єднаний (як під час скидання): логіку з файлу ще не прочитано
+static void driveOff(uint8_t idx)
 {
-    for (uint8_t i = 0; i < RELAY_COUNT; i++) {
-        // Спочатку рівень «вимкнено», потім вихід — щоб реле не клацнуло під час налаштування піна
-        writeOutput(i, activeLow(i));
-        pinMode(relayPins[i], OUTPUT);
-        writeOutput(i, activeLow(i));
-    }
+    // Спочатку рівень «вимкнено», потім вихід — щоб реле не клацнуло під час налаштування піна
+    writeOutput(idx, relayActiveLow[idx]);
+    pinMode(relayPins[idx], OUTPUT);
+    writeOutput(idx, relayActiveLow[idx]);
 }
 #endif
+
+static bool activeLow(uint8_t idx)
+{
+    return relayActiveLow[idx];
+}
+
+static void loadLogic()
+{
+    RelaySavedLogic s;
+    concurrency::LockGuard g(spiLock);
+    if (!FSCom.exists(RELAY_LOGIC_FILE))
+        return;
+    auto f = FSCom.open(RELAY_LOGIC_FILE, FILE_O_READ);
+    if (!f)
+        return;
+    bool ok = f.size() == sizeof(s) && f.read((uint8_t *)&s, sizeof(s)) == (int)sizeof(s) && s.magic == RELAY_LOGIC_MAGIC;
+    f.close();
+    if (!ok)
+        return;
+    for (uint8_t i = 0; i < RELAY_COUNT; i++)
+        relayActiveLow[i] = s.activeLow[i] != 0;
+    LOG_INFO("Relay logic loaded from flash");
+}
+
+static bool saveLogic()
+{
+    RelaySavedLogic s = {};
+    s.magic = RELAY_LOGIC_MAGIC;
+    for (uint8_t i = 0; i < RELAY_COUNT; i++)
+        s.activeLow[i] = relayActiveLow[i];
+    auto f = SafeFile(RELAY_LOGIC_FILE, false);
+    spiLock->lock();
+    f.write((const uint8_t *)&s, sizeof(s));
+    spiLock->unlock();
+    return f.close();
+}
 
 #ifdef RELAY_AUX_PINS
 static const uint8_t auxPins[RELAY_AUX_COUNT] = RELAY_AUX_PINS;
@@ -147,6 +191,9 @@ RelayModule::RelayModule() : SinglePortModule("relay", meshtastic_PortNum_TEXT_M
     for (int16_t &a : servoAngle)
         a = -1;
 #endif
+    loadLogic();
+    for (uint8_t i = 0; i < RELAY_COUNT; i++)
+        driveOff(i);
 #ifdef RELAY_RESTORE_ON_REBOOT
     rebootObserver.observe(&notifyReboot);
     restoreState();
@@ -262,22 +309,31 @@ void RelayModule::setPower(bool on)
 }
 #endif
 
-bool RelayModule::isAllowed(NodeNum from) const
+// Канал керування: ключ каналу вже є перепусткою. Особисте повідомлення: лише від вузла зі списку
+// RELAY_ALLOWED_NODES або зашифроване PKI ключем, внесеним в security.admin_key; від інших ігнорується
+bool RelayModule::isAllowed(const meshtastic_MeshPacket &mp, bool viaChannel) const
 {
 #ifdef RELAY_ALLOWED_NODES
     static const NodeNum allowed[] = RELAY_ALLOWED_NODES;
+    bool listed = false;
     for (NodeNum n : allowed)
-        if (n == from)
-            return true;
-    return false;
+        if (n == mp.from)
+            listed = true;
 #else
-    return true;
+    bool listed = viaChannel;
 #endif
+    if (viaChannel || listed)
+        return listed;
+    if (mp.pki_encrypted && mp.public_key.size == 32)
+        for (const auto &key : config.security.admin_key)
+            if (key.size == 32 && memcmp(mp.public_key.bytes, key.bytes, 32) == 0)
+                return true;
+    return false;
 }
 
-// Текст відповіді з обмеженням довжини корисного навантаження пакета
+// Текст однієї відповіді: 200 байт, бо пакет разом зі службовими полями і PKI має вміститися в ефір (233 — забагато)
 struct RelayReply {
-    char text[meshtastic_Constants_DATA_PAYLOAD_LEN] = "";
+    char text[201] = "";
     size_t len = 0;
 
     void add(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
@@ -325,13 +381,21 @@ void RelayModule::sendStatus(const meshtastic_MeshPacket &req)
             any = true;
         }
     r.add(any ? "\n" : "R: ALL OFF\n");
+    any = false;
+    for (uint8_t i = 0; i < RELAY_COUNT; i++)
+        if (activeLow(i)) {
+            r.add(any ? " R%d" : "ON=LOW: R%d", i + 1);
+            any = true;
+        }
+    if (any)
+        r.add("\n");
     for (uint8_t i = 0; i < RELAY_COUNT; i++)
         if (servoAngle[i] >= 0)
             r.add("S%d=%d ", i + 1, servoAngle[i]);
 #else
     for (uint8_t i = 0; i < RELAY_COUNT; i++) {
         addRelay(r, i);
-        r.add(": %s\n", state[i] ? "ON" : "OFF");
+        r.add(": %s, ON=%s\n", state[i] ? "ON" : "OFF", activeLow(i) ? "LOW" : "HIGH");
     }
 #endif
 #ifdef RELAY_AUX_PINS
@@ -343,6 +407,43 @@ void RelayModule::sendStatus(const meshtastic_MeshPacket &req)
 #endif
     while (r.len && (r.text[r.len - 1] == '\n' || r.text[r.len - 1] == ' '))
         r.text[--r.len] = '\0';
+    sendText(req, r.text, r.len);
+}
+
+// Довідка: лише команди, увімкнені в цій прошивці; якщо не вміщується в один пакет — кількома повідомленнями
+void RelayModule::sendHelp(const meshtastic_MeshPacket &req)
+{
+    char lines[12][64];
+    uint8_t n = 0;
+    snprintf(lines[n++], 64, "Команди (регістр не важливий):\n");
+#ifdef RELAY_PCA9685
+    snprintf(lines[n++], 64, "R1-R%d ON/OFF - реле (PCA9685)\n", RELAY_COUNT);
+    snprintf(lines[n++], 64, "S1 90 - серво, кут 0-180\n");
+#else
+    snprintf(lines[n++], 64, "R1-R%d ON/OFF - реле\n", RELAY_COUNT);
+#endif
+    snprintf(lines[n++], 64, "R1 HIGH/LOW - вмикається 1/0\n");
+    snprintf(lines[n++], 64, "R1 REVERSE - змінити логіку\n");
+#ifdef RELAY_AUX_PINS
+    snprintf(lines[n++], 64, RELAY_AUX_NAME "1-" RELAY_AUX_NAME "%d ON/OFF - %s\n", (int)RELAY_AUX_COUNT,
+             strcmp(RELAY_AUX_NAME, "M") == 0 ? "ключі MOSFET" : "виводи 3,3В");
+#endif
+#ifdef RELAY_PWR_PIN
+    snprintf(lines[n++], 64, "PWR ON/OFF - 3,3В колодки GPS\n");
+#endif
+    snprintf(lines[n++], 64, "ALL OFF - вимкнути все\n");
+    snprintf(lines[n++], 64, "STATUS - стан виходів\n");
+    snprintf(lines[n++], 64, "HELP або ? - ця довідка");
+
+    RelayReply r;
+    for (uint8_t i = 0; i < n; i++) {
+        size_t l = strlen(lines[i]);
+        if (r.len + l > sizeof(r.text) - 1) {
+            sendText(req, r.text, r.len);
+            r = RelayReply();
+        }
+        r.add("%s", lines[i]);
+    }
     sendText(req, r.text, r.len);
 }
 
@@ -396,7 +497,7 @@ ProcessMessage RelayModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
     // Особисті повідомлення або загальні повідомлення в каналі керування; решта каналів ігнорується
     bool viaChannel = isBroadcast(mp.to) && isRelayChannel(mp.channel);
-    if (!(isToUs(&mp) || viaChannel) || isFromUs(&mp) || !isAllowed(mp.from))
+    if (!(isToUs(&mp) || viaChannel) || isFromUs(&mp) || !isAllowed(mp, viaChannel))
         return ProcessMessage::CONTINUE;
 
     // Регістр, пробіли та розділові знаки не мають значення: "r1 on", "R1ON", "Status." — усе одне
@@ -405,6 +506,13 @@ ProcessMessage RelayModule::handleReceived(const meshtastic_MeshPacket &mp)
 
     if (n == 1 && strcmp(tok[0], "STATUS") == 0) {
         sendStatus(mp);
+        return ProcessMessage::CONTINUE;
+    }
+
+    // "?" розбір на слова відкидає, тому перевіряємо сирий текст
+    bool question = n == 0 && memchr(mp.decoded.payload.bytes, '?', mp.decoded.payload.size);
+    if (question || (n == 1 && strcmp(tok[0], "HELP") == 0)) {
+        sendHelp(mp);
         return ProcessMessage::CONTINUE;
     }
 
@@ -442,14 +550,25 @@ ProcessMessage RelayModule::handleReceived(const meshtastic_MeshPacket &mp)
     }
 #endif
 
-    // R<номер> ON|OFF, M<номер> ON|OFF, S<номер> <кут 0–180>
+    // R<номер> ON|OFF|LOW|HIGH|REVERSE, M<номер> ON|OFF, S<номер> <кут 0–180>
     if (n != 3 || !isdigit((unsigned char)tok[1][0]))
         return ProcessMessage::CONTINUE;
     int idx = atoi(tok[1]) - 1;
     bool on = strcmp(tok[2], "ON") == 0;
     bool onOff = on || strcmp(tok[2], "OFF") == 0;
+    bool setLow = strcmp(tok[2], "LOW") == 0;
+    bool setHigh = strcmp(tok[2], "HIGH") == 0;
+    bool toggle = strcmp(tok[2], "REVERSE") == 0 || strcmp(tok[2], "REVERCE") == 0 || strcmp(tok[2], "INVERT") == 0;
 
-    if (strcmp(tok[0], "R") == 0 && onOff && idx >= 0 && idx < RELAY_COUNT) {
+    if (strcmp(tok[0], "R") == 0 && (setLow || setHigh || toggle) && idx >= 0 && idx < RELAY_COUNT) {
+        // Нова логіка: реле одразу вимикається з урахуванням неї
+        relayActiveLow[idx] = toggle ? !activeLow(idx) : setLow;
+        setRelay(idx, false);
+        bool saved = saveLogic();
+        r.add("LOGIC: ");
+        addRelay(r, idx);
+        r.add(" ON=%s, now OFF%s", activeLow(idx) ? "LOW" : "HIGH", saved ? "" : " (NOT SAVED)");
+    } else if (strcmp(tok[0], "R") == 0 && onOff && idx >= 0 && idx < RELAY_COUNT) {
         setRelay(idx, on);
         r.add("%s: ", on ? "ON" : "OFF");
         addRelay(r, idx);

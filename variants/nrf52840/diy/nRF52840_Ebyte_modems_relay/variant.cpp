@@ -63,10 +63,7 @@ void initVariant()
 #endif
 
 #ifdef RELAY_COUNT
-#ifndef RELAY_PCA9685
-    // Входи IN — у стан «вимкнено» ще до подачі живлення на модулі реле
-    relayHardwareInit();
-#endif
+    // Входи IN реле поки від'єднані: їх переведе у «вимкнено» RelayModule, коли прочитає збережену логіку
     relayAuxInit();
 #endif
 }
