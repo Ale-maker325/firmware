@@ -19,6 +19,7 @@
 */
 
 #include "variant.h"
+#include "return_to_menu/EchoProgram.h" // возврат в меню программ, см. ниже
 #include "nrf.h"
 #include "wiring_constants.h"
 #include "wiring_digital.h"
@@ -32,9 +33,16 @@ const uint32_t g_ADigitalPinMap[] = {
     // P1.00 - P1.15
     32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47};
 
-// Выполняется один раз при включении платы: гасим все светодиоды
+// Выполняется один раз при включении платы, раньше кода Meshtastic
 void initVariant()
 {
+    // Возврат в меню программ (пример 19 проекта T-Echo-Lite-SSD1681): нажать RST,
+    // а когда загорится зелёный светодиод - нажать и держать BOOT 3 секунды. Меню
+    // запишется с диска ECHO-DISK на место Meshtastic, настройки Meshtastic останутся.
+    // Если BOOT не нажата или меню на диске нет, Meshtastic запускается как обычно.
+    programReturnIfAsked();
+
+    // Гасим все светодиоды
     pinMode(PIN_LED1, OUTPUT);
     ledOff(PIN_LED1);
 
